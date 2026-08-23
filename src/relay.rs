@@ -247,7 +247,10 @@ async fn expect_relay_response<R: AsyncRead + Unpin>(
 /// watch for incoming CONNECTED frames to accept inbound bridges.
 pub async fn register(config: &RelayConfig) -> Result<(TcpStream, String), RelayError> {
     let relay_addr = config.socket_addr().ok_or_else(|| {
-        RelayError::Config(format!("invalid relay address: {}:{}", config.host, config.port))
+        RelayError::Config(format!(
+            "invalid relay address: {}:{}",
+            config.host, config.port
+        ))
     })?;
 
     tracing::info!(relay = %relay_addr, "connecting to relay server");

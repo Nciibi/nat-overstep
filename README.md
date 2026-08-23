@@ -1,5 +1,10 @@
 # nat-overstep
 
+[![CI](https://github.com/Nciibi/nat-overstep/actions/workflows/ci.yml/badge.svg)](https://github.com/Nciibi/nat-overstep/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/nat-overstep)](https://crates.io/crates/nat-overstep)
+[![docs.rs](https://img.shields.io/docsrs/nat-overstep)](https://docs.rs/nat-overstep)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/Nciibi/nat-overstep)
+
 A lightweight, pure-Rust NAT traversal toolkit. Tokio-native, zero heavy
 dependencies, and built from components proven in a production peer-to-peer
 encrypted messenger.
@@ -94,6 +99,17 @@ cargo run --example discover
 - **No crypto in the wire path** — the relay never sees plaintext if you run
   E2EE on top of the bridged stream (as the upstream messenger does).
 
+## Testing
+
+```sh
+cargo test        # unit + doc tests
+cargo run --example discover   # live STUN query against public servers
+```
+
+CI runs format check, clippy (`-D warnings`), tests on Linux/Windows/macOS,
+and a crates.io publish dry-run on every push.
+
 ## License
 
-MIT OR Apache-2.0
+Licensed under either of [Apache-2.0](LICENSE-APACHE) or
+[MIT](LICENSE-MIT) at your option.

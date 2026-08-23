@@ -1,7 +1,7 @@
 //! ICE-style candidate types, gathering, and prioritization.
-use serde::{Deserialize, Serialize};
 use crate::local_addr;
 use crate::stun;
+use serde::{Deserialize, Serialize};
 
 // ─── Candidate Types ────────────────────────────────────────────────────────
 
@@ -151,9 +151,7 @@ pub fn gather_ipv6_candidates() -> Vec<NetworkCandidate> {
 
 /// Gather server-reflexive candidates from STUN results.
 /// Maps each STUN result to a candidate with type=ServerReflexive.
-pub fn gather_reflexive_candidates(
-    multi_result: &stun::StunMultiResult,
-) -> Vec<NetworkCandidate> {
+pub fn gather_reflexive_candidates(multi_result: &stun::StunMultiResult) -> Vec<NetworkCandidate> {
     let base = local_addr::gather_host_candidates()
         .first()
         .map(|a| a.to_string());
@@ -178,4 +176,3 @@ pub fn gather_reflexive_candidates(
         })
         .collect()
 }
-
