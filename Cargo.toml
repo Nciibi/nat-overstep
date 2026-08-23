@@ -5,7 +5,7 @@ edition = "2021"
 description = "Lightweight NAT traversal toolkit: RFC 8489 STUN client, ICE-style candidate gathering, TCP simultaneous-open hole punching, and a TURN-inspired TCP relay fallback with Happy Eyeballs racing"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Nciibi/nat-overstep.git"
-rust-version = "1.81"
+rust-version = "1.84"
 keywords = ["nat", "stun", "hole-punching", "p2p", "networking"]
 categories = ["network-programming"]
 

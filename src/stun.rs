@@ -25,10 +25,6 @@ const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.nextcloud.com:3478",
 ];
 
-/// Per-server query timeout (used externally, keep for API consistency).
-#[expect(dead_code, reason = "Reserved for external API consistency")]
-const STUN_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Magic cookie as defined in RFC 8489 §6.
 const STUN_MAGIC_COOKIE: u32 = 0x2112A442;
 
@@ -43,10 +39,6 @@ const XOR_MAPPED_ADDRESS: u16 = 0x0020;
 
 /// MAPPED-ADDRESS attribute type (legacy fallback, RFC 3489).
 const MAPPED_ADDRESS: u16 = 0x0001;
-
-/// Minimum valid STUN message size: header (20B) + attribute header (4B) + addr (8B).
-#[expect(dead_code, reason = "Reserved for message validation")]
-const MIN_STUN_MESSAGE: usize = 32;
 
 // ─── NAT Classification ─────────────────────────────────────────────────────
 
@@ -287,7 +279,9 @@ async fn query_single_server(
     query_timeout: Duration,
 ) -> Result<SocketAddr, StunError> {
     // ── DNS resolution with timeout ──
-    let addr = timeout(query_timeout, tokio::net::lookup_host(server))
+    // Collect ALL resolved addresses so we can pick one matching the
+    // socket's address family (dual-stack hosts may resolve AAAA first).
+    let resolved: Vec<SocketAddr> = timeout(query_timeout, tokio::net::lookup_host(server))
         .await
         .map_err(|_| StunError::Timeout {
             server: server.to_string(),
@@ -296,19 +290,38 @@ async fn query_single_server(
             server: server.to_string(),
             error: e.to_string(),
         })?
-        .next()
-        .ok_or_else(|| StunError::DnsError {
+        .collect();
+
+    if resolved.is_empty() {
+        return Err(StunError::DnsError {
             server: server.to_string(),
             error: "no addresses found".to_string(),
-        })?;
+        });
+    }
 
     // ── Bind ephemeral UDP socket (try IPv4, fall back to IPv6) ──
     // On IPv6-only networks (mobile hotspots, some cloud VPCs), binding
     // to 0.0.0.0 fails because it explicitly requests IPv4.
-    let socket = match UdpSocket::bind("0.0.0.0:0").await {
-        Ok(s) => s,
-        Err(_) => UdpSocket::bind("[::]:0").await.map_err(StunError::Io)?,
+    let (socket, bound_v4) = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => (s, true),
+        Err(_) => (
+            UdpSocket::bind("[::]:0").await.map_err(StunError::Io)?,
+            false,
+        ),
     };
+
+    // Pick a resolved address whose family matches the bound socket,
+    // otherwise send_to would fail with an address-family mismatch.
+    let addr = *resolved
+        .iter()
+        .find(|a| a.is_ipv4() == bound_v4)
+        .ok_or_else(|| StunError::DnsError {
+            server: server.to_string(),
+            error: format!(
+                "no {} address after resolution",
+                if bound_v4 { "IPv4" } else { "IPv6" }
+            ),
+        })?;
 
     // Socket timeout is handled entirely by the outer tokio::time::timeout
     // wrapping the recv_from call. No need for set_read_timeout here.
@@ -326,12 +339,22 @@ async fn query_single_server(
     // ── Receive response with timeout ──
     // STUN messages over UDP are limited to 576 bytes (RFC 8489 §7.1).
     let mut buf = [0u8; 576];
-    let (len, _src) = timeout(query_timeout, socket.recv_from(&mut buf))
+    let (len, src) = timeout(query_timeout, socket.recv_from(&mut buf))
         .await
         .map_err(|_| StunError::Timeout {
             server: server.to_string(),
         })?
         .map_err(StunError::Io)?;
+
+    // ── Validate response source (RFC 8489 §7.3) ──
+    // Discard datagrams not originating from the server we queried —
+    // this closes the door on off-path spoofed responses even before
+    // the transaction-ID check below.
+    if src.ip() != addr.ip() {
+        return Err(StunError::TransactionIdMismatch {
+            server: server.to_string(),
+        });
+    }
 
     // ── Parse and validate response ──
     parse_binding_response(&buf[..len], &transaction_id).map_err(|_| StunError::InvalidResponse {
@@ -572,19 +595,20 @@ pub async fn check_all_servers(config: &StunConfig) -> Vec<StunServerHealth> {
 
 /// Attempt to classify the NAT type based on STUN behaviour.
 ///
-/// This uses a heuristic: if multiple STUN servers all report the same
-/// public IP, we're behind a cone NAT (or no NAT). If servers disagree,
-/// it could be asymmetric routing or a symmetric NAT — we flag it.
-///
-/// Full classification requires sending from multiple ports/destinations
-/// and is deferred to a future enhancement; this gives a useful diagnostic.
+/// This uses heuristics based on how the mapped address varies across
+/// servers:
+/// - Different mapped IPs per server → symmetric NAT (or extreme
+///   asymmetric routing).
+/// - Same IP but **different mapped ports** per server → endpoint-dependent
+///   mapping, i.e. also a symmetric NAT.
+/// - Fully consistent mapping → cone NAT (or no NAT); distinguishing
+///   full/restricted/port-restricted requires additional probing, so we
+///   default to the most common: port-restricted cone.
 pub fn classify_nat(result: &StunMultiResult) -> NatType {
     if result.results.is_empty() {
         return NatType::Blocked;
     }
 
-    // Check if any public IP differs. For symmetric NATs, each STUN server
-    // would see a different source port (and possibly IP).
     let unique_ips: std::collections::HashSet<std::net::IpAddr> =
         result.results.iter().map(|r| r.public_addr.ip()).collect();
 
@@ -594,6 +618,18 @@ pub fn classify_nat(result: &StunMultiResult) -> NatType {
         NatType::Symmetric
     } else if unique_ips.len() == 1 {
         let first = result.results[0].public_addr;
+
+        // Endpoint-dependent mapping: each destination (STUN server) saw a
+        // different source port — the hallmark of a symmetric NAT.
+        let unique_ports: std::collections::HashSet<u16> = result
+            .results
+            .iter()
+            .map(|r| r.public_addr.port())
+            .collect();
+        if unique_ports.len() > 1 {
+            return NatType::Symmetric;
+        }
+
         // If the public IP is a private range, there's definitely a NAT
         // and it's probably symmetric for TCP purposes.
         let is_private = match first.ip() {
@@ -610,10 +646,10 @@ pub fn classify_nat(result: &StunMultiResult) -> NatType {
             // proper STUN servers, but if it does, we can't trust it.
             NatType::Unknown
         } else if is_global_unicast(first.ip()) {
-            // Single consistent public IP — cone NAT or no NAT.
-            // Distinguishing full/restricted/port-restricted requires
-            // additional probing (send from different ports/addresses).
-            // Default to the most common: port-restricted cone.
+            // Single consistent public IP AND consistent port — cone NAT
+            // or no NAT. Distinguishing full/restricted/port-restricted
+            // requires additional probing; default to the most common:
+            // port-restricted cone.
             NatType::PortRestrictedCone
         } else {
             NatType::Unknown
@@ -802,7 +838,8 @@ mod tests {
 
     #[test]
     fn test_nat_classification_different_port_same_ip() {
-        // Same IP but different port = port-restricted cone, not symmetric.
+        // Same IP but different port per server = endpoint-dependent
+        // mapping = symmetric NAT.
         let addr1: SocketAddr = "8.8.8.8:12345".parse().unwrap();
         let addr2: SocketAddr = "8.8.8.8:54321".parse().unwrap();
         let multi = StunMultiResult {
@@ -824,7 +861,7 @@ mod tests {
             responding_servers: 2,
         };
         let nat = classify_nat(&multi);
-        assert_eq!(nat, NatType::PortRestrictedCone);
+        assert_eq!(nat, NatType::Symmetric);
     }
 
     #[test]

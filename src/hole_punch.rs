@@ -398,7 +398,29 @@ async fn race_accept_or_connect(
 
             tokio::select! {
                 result = accept => result,
-                result = connect => result,
+                result = connect => match result {
+                    Ok(r) => Ok(r),
+                    Err(connect_err) => {
+                        // Outbound connects all failed (expected behind a
+                        // NAT). The peer may still punch into our shadow
+                        // listener — keep accepting until the overall
+                        // deadline instead of failing immediately.
+                        tracing::info!("outbound punch failed; waiting for inbound");
+                        match time::timeout(OVERALL_TIMEOUT, listener.accept()).await {
+                            Ok(Ok((stream, peer))) => {
+                                let _ = stream.set_nodelay(true);
+                                tracing::info!(peer = %peer, "hole-punch accept won after connect fallback");
+                                Ok(HolePunchResult {
+                                    stream,
+                                    role: Role::Responder,
+                                    remote_addr: peer,
+                                })
+                            }
+                            Ok(Err(e)) => Err(ConnectionError::Io(e)),
+                            Err(_) => Err(connect_err),
+                        }
+                    }
+                },
             }
         }
     }
